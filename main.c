@@ -148,6 +148,48 @@ static bool resolve(const char *cwd,const char *arg,char *out) {
     return true;
 }
 
+// WinSCP switches the whole listing to a legacy code page on one bad name.
+static bool valid_utf8(const char *name) {
+    const unsigned char *p=(const unsigned char*)name;
+    while (*p) {
+        unsigned b=*p++;
+        if (b<128) continue;
+        if (b<0xc2 || b>0xf4) return false;
+        if ((b==0xe0 && *p<0xa0) || (b==0xed && *p>=0xa0) ||
+            (b==0xf0 && *p<0x90) || (b==0xf4 && *p>=0x90)) return false;
+        int count=b<0xe0 ? 1 : b<0xf0 ? 2 : 3;
+        while (count--) if ((*p++ & 0xc0)!=0x80) return false;
+    }
+    return true;
+}
+
+static bool modified(const char *path,const struct stat *st,struct tm *out) {
+    time_t when=st->st_mtime;
+#ifndef _WIN32
+    if (when<=0) {
+        FsFileSystem *sd=fsdevGetDeviceFileSystem("sdmc");
+        FsTimeStampRaw ts={0};
+        if (sd && R_SUCCEEDED(fsFsGetFileTimeStampRaw(sd,path+strlen(ROOT),&ts))
+            && ts.is_valid) when=(time_t)ts.modified;
+    }
+#else
+    (void)path;
+#endif
+    return when>0 && date_ok(&when,out);
+}
+
+// FAT has no POSIX owners. Report the permissions of the FTP identity.
+static bool facts(Sock s,const char *path,const char *name,const struct stat *st,bool single) {
+    bool dir=S_ISDIR(st->st_mode);
+    char date[32]="",size[40]="";
+    struct tm t;
+    if (modified(path,st,&t)) strftime(date,sizeof(date),"modify=%Y%m%d%H%M%S;",&t);
+    if (!dir) snprintf(size,sizeof(size),"size=%lld;",(long long)st->st_size);
+    return reply(s,"%stype=%s;%s%sperm=%s;UNIX.mode=%s;UNIX.owner=ftp;UNIX.group=ftp; %s%s",
+        single?"250-Entry\r\n ":"",dir?"dir":"file",size,date,
+        dir?"celm":"rw",dir?"0755":"0644",name,single?"\r\n250 End":"");
+}
+
 static bool listing(Sock data,const char *path,bool names,bool machine) {
     DIR *dir = opendir(path);
     if (!dir) return false;
@@ -156,7 +198,7 @@ static bool listing(Sock data,const char *path,bool names,bool machine) {
     while (!stop && (entry=readdir(dir))) {
         const char *name = entry->d_name;
         if (!strcmp(name,".") || !strcmp(name,"..") || !strncasecmp(name,".simpleftp-",11)
-            || strpbrk(name,"\r\n")) continue;
+            || !valid_utf8(name) || strpbrk(name,"\r\n")) continue;
         if (names) ok=reply(data,"%s",name);
         else {
             char child[1200];
@@ -165,18 +207,18 @@ static bool listing(Sock data,const char *path,bool names,bool machine) {
                               path[strlen(path)-1]=='/'?"":"/",name);
             if (size<0 || size>=(int)sizeof(child) || stat(child,&st)) continue;
             bool folder=S_ISDIR(st.st_mode);
-            if (machine) ok=reply(data,"type=%s;size=%lld; %s",
-                folder?"dir":"file",(long long)st.st_size,name);
+            if (machine) ok=facts(data,child,name,&st,false);
             else {
-                char date[40];
-                time_t when=st.st_mtime;
+                char date[40]="??? ?? ????";
                 struct tm t;
-                if (!date_ok(&when,&t) || !strftime(date,sizeof(date),"%b %d %Y",&t)) {
-                    ok=false;
-                    break;
+                if (modified(child,&st,&t)) {
+                    time_t now=time(NULL);
+                    struct tm today;
+                    bool recent=date_ok(&now,&today) && today.tm_year==t.tm_year;
+                    strftime(date,sizeof(date),recent?"%b %d %H:%M":"%b %d %Y",&t);
                 }
-                ok=reply(data,"%crwxr-xr-x 1 ftp ftp %lld %s %s",
-                    folder?'d':'-',(long long)st.st_size,date,name);
+                ok=reply(data,"%s 1 ftp ftp %lld %s %s",
+                    folder?"drwxr-xr-x":"-rw-r--r--",(long long)st.st_size,date,name);
             }
         }
         if (!ok) break;
@@ -289,8 +331,9 @@ static bool command(Session *c,char *cmd) {
     else arg=cmd+strlen(cmd);
     if (CMD("QUIT")) { reply(s,"221 Bye"); return false; }
     if (CMD("SYST")) return reply(s,"215 UNIX Type: L8");
-    if (CMD("FEAT")) return reply(s,"211-Features\r\n UTF8\r\n EPSV\r\n SIZE\r\n REST STREAM\r\n MLST type*;size*;\r\n211 End");
-    if (CMD("OPTS") && !strncasecmp(arg,"UTF8",4)) return reply(s,"200 UTF8");
+    if (CMD("FEAT")) return reply(s,"211-Features\r\n UTF8\r\n EPSV\r\n SIZE\r\n REST STREAM\r\n MDTM\r\n MLST type*;size*;modify*;perm*;UNIX.mode*;UNIX.owner*;UNIX.group*;\r\n211 End");
+    if (CMD("OPTS") && (!strcasecmp(arg,"UTF8 ON") || !strcasecmp(arg,"UTF8") ||
+                        !strcasecmp(arg,"UTF-8 ON"))) return reply(s,"200 UTF8 enabled");
     if (CMD("NOOP")) return reply(s,"200 OK");
     if (CMD("USER")) {
         c->logged=false;
@@ -319,12 +362,12 @@ static bool command(Session *c,char *cmd) {
         if (*arg) arg++;
     }
     char rel[CAP],path[CAP+sizeof(ROOT)];
-    if (!resolve(c->cwd,arg,rel)) return reply(s,"550 Bad path");
+    if (!valid_utf8(arg) || !resolve(c->cwd,arg,rel)) return reply(s,"550 Bad path");
     snprintf(path,sizeof(path),ROOT "%s",rel);
-    struct stat st;
+    struct stat st={0};
     bool exists=!stat(path,&st);
     bool dir=exists && S_ISDIR(st.st_mode);
-    if (!strcmp(rel,"/")) { exists=dir=true; st.st_size=0; }
+    if (!strcmp(rel,"/")) { exists=dir=true; st.st_size=0; st.st_mode=S_IFDIR; }
     if (CMD("CWD") || CMD("CDUP")) {
         if (!dir) return reply(s,"550 No directory");
         strcpy(c->cwd,rel);
@@ -340,8 +383,15 @@ static bool command(Session *c,char *cmd) {
     }
     if (CMD("MLST")) {
         if (!exists) return reply(s,"550 No entry");
-        return reply(s,"250-Entry\r\n type=%s;size=%lld; %s\r\n250 End",
-                     dir?"dir":"file",(long long)st.st_size,rel);
+        return facts(s,path,rel,&st,true);
+    }
+    if (CMD("MDTM")) {
+        struct tm t;
+        char date[20];
+        if (!exists || !modified(path,&st,&t) ||
+            !strftime(date,sizeof(date),"%Y%m%d%H%M%S",&t))
+            return reply(s,"550 Timestamp unavailable");
+        return reply(s,"213 %s",date);
     }
     bool list=CMD("LIST") || CMD("NLST") || CMD("MLSD");
     bool upload=CMD("STOR");

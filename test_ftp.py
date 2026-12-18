@@ -1,6 +1,7 @@
 """Windows loopback integration tests. Build test.exe with MinGW first."""
 import ftplib
 import io
+import time
 import os
 import socket
 import struct
@@ -49,6 +50,26 @@ with tempfile.TemporaryDirectory() as folder:
             for path in ("../x", "/../outside","sdmc:/file","..\\bad","/.simpleftp-hidden"):
                 denied(lambda: f.sendcmd("STOR "+path))
             denied(lambda: f.sendcmd("PORT 127,0,0,1,1,1"))
+            assert f.sendcmd("OPTS UTF8 ON").startswith("200")
+            folder_name = "保存先"
+            filename = "日本語 テスト.txt"
+            f.mkd(folder_name)
+            assert dict(f.mlsd())[folder_name]["unix.mode"] == "0755"
+            f.cwd(folder_name)
+            assert f.pwd() == "/" + folder_name
+            f.storbinary("STOR "+filename, io.BytesIO(b"hello"))
+            target = Path(folder)/"share"/folder_name/filename
+            assert target.read_bytes() == b"hello"
+            stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime(target.stat().st_mtime))
+            assert f.sendcmd("MDTM "+filename) == "213 "+stamp
+            facts = dict(f.mlsd())[filename]
+            assert facts["modify"] == stamp and facts["unix.mode"] == "0644"
+            assert facts["unix.owner"] == "ftp" and facts["unix.group"] == "ftp"
+            assert "modify="+stamp+";" in f.sendcmd("MLST "+filename)
+            result = io.BytesIO()
+            f.retrbinary("RETR "+filename, result.write)
+            assert result.getvalue() == b"hello"
+            f.cwd("/")
             f.mkd("folder")
             f.cwd("folder")
             assert f.pwd()=="/folder"
@@ -77,7 +98,7 @@ with tempfile.TemporaryDirectory() as folder:
             with ThreadPoolExecutor(3) as pool:
                 list(pool.map(roundtrip,range(3)))
         assert not list((Path(folder)/"share").glob(".simpleftp-*"))
-        print("PASS: anonymous, path isolation, PASV, EPSV negotiation, LIST/MLSD, overwrite, reset rollback, empty file, 3 concurrent 8 MiB transfers, REST")
+        print("PASS: UTF-8, timestamps, modes, owner, anonymous, path isolation, PASV, EPSV negotiation, LIST/MLSD, overwrite, reset rollback, empty file, 3 concurrent 8 MiB transfers, REST")
     finally:
         p.terminate()
         p.wait()
